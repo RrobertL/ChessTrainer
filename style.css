@@ -605,3 +605,7 @@ button:disabled {
     font-size: 14px;
   }
 }
+#mixed,
+#review {
+  margin: 18px auto 0;
+}

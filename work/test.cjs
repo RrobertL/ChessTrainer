@@ -12,7 +12,7 @@ const { chromium } = require("playwright");
     await p.goto("http://localhost:3000/");
     await p.screenshot({ path: "work/home.png" });
     await p.click("#demo");
-    await p.click("#train");
+    await p.click("#mixed");
     console.log(await p.locator("body").innerText());
     await p.screenshot({ path: "work/demo.png" });
     await p.click("#reveal");

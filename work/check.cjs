@@ -35,6 +35,9 @@ const { chromium } = require("playwright");
       }),
     );
     await load("tester");
+    const assert = require("node:assert/strict");
+    assert.equal(await p.locator(".case").count(), 1);
+    assert.equal(await p.innerText("#train"), "Practice 1 new position");
     await p.click("#train");
     await p.waitForSelector(".board");
     for (const sq of ["a1", "a2"]) await p.click("[data-sq=" + sq + "]");
@@ -60,6 +63,8 @@ const { chromium } = require("playwright");
       buffer: Buffer.from(pgn),
     });
     await p.click("#load");
+    await p.waitForSelector("#train");
+    assert.equal(await p.innerText("#train"), "Replay 1 position");
     await p.click("#train");
     await p.waitForSelector(".board");
     console.log(await p.innerText(".panel"));

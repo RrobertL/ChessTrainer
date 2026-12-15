@@ -45,7 +45,7 @@ let generation = 0,
   lessons,
   index,
   summary,
-  missed;
+  reviews = [];
 function theme() {
   $("#theme").innerHTML = icon(
     document.body.classList.contains("light") ? "moon" : "sun",
@@ -64,7 +64,7 @@ function modal(html) {
 }
 $("#help").onclick = () =>
   modal(
-    `<h2>How it works</h2><p>Enter your Chess.com handle. We read up to 30 recent public games and look for standard chess endings with 12 or fewer pieces. You can also import a PGN.</p><p>Stockfish 19 Lite compares selected moves with alternatives in your browser. Larger estimated swings come first. Short searches can miss deeper ideas.</p><p>Select a piece and its destination. Compare the replies, then try again without hints. Missed exercises return at the end.</p><button class="primary" id="ok">Got it</button>`,
+    `<h2>How it works</h2><p>Enter your Chess.com handle. We read up to 30 recent public games and look for standard chess endings with 12 or fewer pieces. You can also import a PGN.</p><p>Stockfish 19 Lite compares selected moves with alternatives in your browser. Larger estimated swings come first. Short searches can miss deeper ideas.</p><p>Select a piece and its destination. Compare the replies, then try again without hints. Choose Review at the end to revisit missed exercises.</p><button class="primary" id="ok">Got it</button>`,
   );
 dlg.onclick = (e) => {
   if (e.target.id === "ok") dlg.close();
@@ -364,11 +364,12 @@ async function start(user, data) {
       if (sample) evidence.push(drill);
     }
     if (id !== generation) return;
-    index = 0;
-    missed = 0;
-    plan = [...lessons];
+    activeCategory = "";
+    historyKey =
+      "trainer.positions.v1." + fingerprint(user ? "player:" + user : "demo");
+    plan = unique([...lessons, ...list, ...evidence]);
     if (evidence.length) profile();
-    else lesson();
+    else begin(plan);
   } catch (e) {
     if (id !== generation) return;
     home();
@@ -444,6 +445,79 @@ function sound(t, r) {
     !(t.best.score > 9900 && r.score < 9900)
   );
 }
+
+let activeCategory = "",
+  historyKey = "",
+  pool = [];
+const memory = new Map();
+function fingerprint(value) {
+  let h = 2166136261;
+  for (const ch of value) h = Math.imul(h ^ ch.charCodeAt(0), 16777619);
+  return (h >>> 0).toString(36);
+}
+const position = (t) => t.fen.split(" ").slice(0, 4).join(" ");
+const key = (t) => fingerprint(position(t));
+function unique(items) {
+  const seen = new Set();
+  return items.filter((t) => {
+    const id = position(t);
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+}
+function historyForPlayer() {
+  if (!memory.has(historyKey)) {
+    let saved = [];
+    try {
+      const data = JSON.parse(localStorage.getItem(historyKey));
+      if (Array.isArray(data))
+        saved = data.filter((x) => typeof x === "string").slice(-500);
+    } catch {}
+    memory.set(historyKey, saved);
+  }
+  return memory.get(historyKey);
+}
+function markShown(t) {
+  const recent = [
+    ...historyForPlayer().filter((id) => id !== key(t)),
+    key(t),
+  ].slice(-500);
+  memory.set(historyKey, recent);
+  try {
+    localStorage.setItem(historyKey, JSON.stringify(recent));
+  } catch {}
+}
+function nextSet(items, first) {
+  const recent = historyForPlayer();
+  const available = unique(first ? [first, ...items] : items);
+  const fresh = available.filter((t) => !recent.includes(key(t)));
+  if (first) return [first, ...fresh.filter((t) => t !== first)].slice(0, 6);
+  if (fresh.length) return fresh.slice(0, 6);
+  return available
+    .sort((a, b) => recent.indexOf(key(a)) - recent.indexOf(key(b)))
+    .slice(0, 6);
+}
+function begin(items, first) {
+  pool = items;
+  lessons = nextSet(items, first);
+  reviews = [];
+  index = 0;
+  lesson();
+}
+function practiceLabel(items) {
+  const n = unique(items).filter(
+    (t) => !historyForPlayer().includes(key(t)),
+  ).length;
+  return n
+    ? "Practice " +
+        Math.min(6, n) +
+        " new " +
+        (n === 1 ? "position" : "positions")
+    : "Replay " +
+        Math.min(6, unique(items).length) +
+        (unique(items).length === 1 ? " position" : " positions");
+}
 function profile() {
   const groups = [
     ["Pawn endings", (t) => !/[qrnb]/i.test(t.fen.split(" ")[0])],
@@ -478,29 +552,36 @@ function profile() {
  <div class="dnaGrid"><div class="card"><h3>Where did you hold your ground?</h3><p>Choose a category to inspect its moves.</p>
  ${groups.map(({ name, items, good }, i) => `<button class="metric" data-group="${i}"><strong>${name}</strong><b>${good} / ${items.length}</b><span>${Math.round((100 * good) / items.length)}%</span><progress max="${items.length}" value="${good}"></progress></button>`).join("")}
  <details><summary>How scores work</summary><p>${sample ? "Demo moves are handpicked examples. " : ""}Each fraction counts moves that met the drill standard. Stockfish searches to depth 12. Moves must stay within 0.10 on a compressed evaluation scale, preserve a detected forced mate and avoid new forced losses. A mate in one must be taken. Playing ahead starts at +1.80 and defending below −0.50. Categories overlap. Small samples can change quickly.</p></details></div>
- <div class="card"><div id="examples"></div><button id="train" class="primary">Start practice ${icon("arrow-right")}</button><button class="plain" id="exitReport">Back home</button></div></div></section>`;
+ <div class="card"><div id="examples"></div><button id="train" class="primary">Start practice ${icon("arrow-right")}</button><button class="plain" id="mixed">Mixed practice</button><button class="plain" id="exitReport">Back home</button></div></div></section>`;
   function select(i) {
     const { items, name, miss } = groups[i];
+    activeCategory = name;
+    $("#train").textContent = practiceLabel(items);
+    $("#train").onclick = () => begin(items);
+    const choices = unique(items);
+    const seen = historyForPlayer();
+
     document
       .querySelectorAll(".metric")
       .forEach((b, j) => b.setAttribute("aria-pressed", i === j));
     $("#examples").innerHTML =
-      `<div class="label">${miss ? "Practice focus" : "Keep sharp"}</div><h2>${name}</h2><p>${miss} of ${items.length} moves worth revisiting. Pick one to train it first.</p><div class="cases">${items.map((t, j) => `<button class="case" data-item="${j}"><div><strong>${t.title}</strong><small>${esc(t.source)}</small></div><span>${sound(t, t.actual) ? "Held" : "Review"} →</span></button>`).join("")}</div>`;
+      `<div class="label">${miss ? "Practice focus" : "Keep sharp"}</div><h2>${name}</h2><p>${miss} of ${items.length} moves worth revisiting. ${choices.length} distinct ${choices.length === 1 ? "position" : "positions"}. Pick a move to start there.</p><div class="cases">${choices.map((t, j) => `<button class="case" data-item="${j}"><div><strong>${t.title}</strong><small>${esc(t.source)}</small></div><span>${seen.includes(key(t)) ? "Replay" : sound(t, t.actual) ? "Held" : "Review"} →</span></button>`).join("")}</div>`;
     document
       .querySelectorAll(".case")
-      .forEach((b, j) => (b.onclick = () => begin(items[j])));
-  }
-  function begin(t) {
-    lessons = t ? [t, ...plan.filter((x) => x !== t)].slice(0, 6) : [...plan];
-    index = missed = 0;
-    lesson();
+      .forEach((b, j) => (b.onclick = () => begin(items, choices[j])));
   }
   document
     .querySelectorAll(".metric")
     .forEach((b, i) => (b.onclick = () => select(i)));
-  $("#train").onclick = () => begin();
+  $("#mixed").textContent = "Mixed · " + practiceLabel(plan);
+  $("#mixed").onclick = () => begin(plan);
   $("#exitReport").onclick = home;
-  select(0);
+  select(
+    Math.max(
+      0,
+      groups.findIndex((g) => g.name === activeCategory),
+    ),
+  );
   icons();
 }
 function compare(t, a, b, left, right) {
@@ -677,6 +758,7 @@ function lesson() {
     id = generation,
     base = new Chess(t.fen),
     side = base.turn();
+  markShown(t);
   let mistake;
   let selected = "",
     busy = false,
@@ -750,8 +832,7 @@ function lesson() {
     busy = true;
     selected = "";
     if ((retry || hinted) && !t.repeat) {
-      lessons.push({ ...t, repeat: true });
-      missed++;
+      reviews.push(t);
     }
     let variation = new Chess(t.fen),
       active = result;
@@ -832,7 +913,10 @@ function lesson() {
         try {
           const variant = await mutate(t, result.line[0], id);
           if (id !== generation) return;
-          if (variant) {
+          if (
+            variant &&
+            !lessons.some((l) => position(l) === position(variant))
+          ) {
             lessons.splice(++index, 0, variant);
             lesson();
             return;
@@ -848,7 +932,7 @@ function lesson() {
     }
     $("#next").onclick = () => {
       if (++index < lessons.length) return lesson();
-      main.innerHTML = `<section class="panel center"><div class="label">Session complete</div><h2>${lessons.length - missed} positions trained</h2><p>${missed} revisited after hints or retries.</p><button class="primary" id="again">Practice again</button><button class="plain" id="back">Back home</button></section>`;
+      main.innerHTML = `<section class="panel center"><div class="label">Session complete</div><h2>${lessons.length} ${lessons.length === 1 ? "position" : "positions"} trained</h2>${reviews.length ? '<button id="review">Review ' + reviews.length + " with hints or retries</button>" : ""}<button class="primary" id="again">${practiceLabel(pool)}</button><button class="plain" id="back">Back home</button></section>`;
       if (evidence.length) {
         $("#back").insertAdjacentHTML(
           "beforebegin",
@@ -856,12 +940,14 @@ function lesson() {
         );
         $("#stats").onclick = profile;
       }
-      $("#again").onclick = () => {
-        index = 0;
-        lessons = lessons.filter((l) => !l.repeat);
-        missed = 0;
-        lesson();
-      };
+      $("#again").onclick = () => begin(pool);
+      if (reviews.length)
+        $("#review").onclick = () => {
+          lessons = reviews.map((t) => ({ ...t, repeat: true }));
+          reviews = [];
+          index = 0;
+          lesson();
+        };
       $("#back").onclick = home;
     };
   }
