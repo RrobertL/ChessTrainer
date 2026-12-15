@@ -609,3 +609,26 @@ button:disabled {
 #review {
   margin: 18px auto 0;
 }
+.tempo {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--ink);
+  background: color-mix(in srgb, var(--grade) 15%, var(--well));
+  padding: 4px 9px;
+  border-radius: 7px;
+  margin: 5px 0;
+  font-weight: 900;
+}
+.tempo::before {
+  content: "";
+  background: var(--grade);
+  border-radius: 50%;
+  width: 9px;
+  height: 9px;
+  flex: none;
+}
+.reason {
+  margin: 4px 0 7px;
+}

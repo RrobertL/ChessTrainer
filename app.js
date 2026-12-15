@@ -1,3 +1,5 @@
+import { engine as tempoEngine } from "./tempo/engine.mjs";
+import { review, message } from "./tempo/review.mjs";
 import { Chess } from "chess.js";
 import {
   createIcons,
@@ -64,7 +66,7 @@ function modal(html) {
 }
 $("#help").onclick = () =>
   modal(
-    `<h2>How it works</h2><p>Enter your Chess.com handle. We read up to 30 recent public games and look for standard chess endings with 12 or fewer pieces. You can also import a PGN.</p><p>Stockfish 19 Lite compares selected moves with alternatives in your browser. Larger estimated swings come first. Short searches can miss deeper ideas.</p><p>Select a piece and its destination. Compare the replies, then try again without hints. Choose Review at the end to revisit missed exercises.</p><button class="primary" id="ok">Got it</button>`,
+    `<h2>How it works</h2><p>Enter your Chess.com handle. We read up to 30 recent public games and look for standard chess endings with 12 or fewer pieces. You can also import a PGN.</p><p>Tempo’s Classic and Common labels appear together. Stockfish 19 Lite compares selected moves with alternatives in your browser. Larger estimated swings come first. Short searches can miss deeper ideas.</p><p>Select a piece and its destination. Compare the replies, then try again without hints. Choose Review at the end to revisit missed exercises.</p><button class="primary" id="ok">Got it</button>`,
   );
 dlg.onclick = (e) => {
   if (e.target.id === "ok") dlg.close();
@@ -152,37 +154,42 @@ const url =
   blob(ENGINE, "text/javascript") +
   "#" +
   encodeURIComponent(blob(WASM, "application/wasm"));
-function search(fen, move = "", depth = 12) {
-  if (!engine) engine = new Worker(url);
-  const w = engine;
-  return new Promise((resolve, reject) => {
-    let best;
-    const timer = setTimeout(
+async function search(fen, uci = "") {
+  if (!engine) {
+    const w = new Worker(url);
+    w.run = tempoEngine(
+      (command) => w.postMessage(command),
+      (listen) => {
+        w.onmessage = (e) => listen(e.data);
+      },
+    );
+    engine = w;
+  }
+  const w = engine,
+    c = new Chess(fen),
+    side = c.turn() === "w" ? 1 : -1;
+  if (uci) c.move(uci);
+  let timer;
+  const failure = new Promise((_, reject) => {
+    timer = setTimeout(
       () => reject(Error("Engine timed out. Please reload.")),
       20000,
     );
-    w.onerror = () => {
-      clearTimeout(timer);
+    w.onerror = () =>
       reject(Error("Engine unavailable. Try Chrome or Firefox."));
-    };
-    w.onmessage = ({ data }) => {
-      const a = data.match(/score (cp|mate) (-?\d+).* pv (.+)/);
-      if (a)
-        best = {
-          score:
-            a[1] === "cp"
-              ? +a[2]
-              : Math.sign(+a[2]) * (10000 - Math.abs(+a[2])),
-          line: a[3].trim().split(" "),
-        };
-      if (data.startsWith("bestmove")) {
-        clearTimeout(timer);
-        best ? resolve(best) : reject(Error("No line found."));
-      }
-    };
-    w.postMessage("position fen " + fen);
-    w.postMessage("go depth " + depth + (move ? " searchmoves " + move : ""));
   });
+  try {
+    const [row] = await Promise.race([w.run(c.fen(), 1, "depth 12"), failure]);
+    if (!row) throw Error("No engine line found.");
+    const mate = c.isCheckmate() ? 1 : row.mate * side;
+    const score = mate
+      ? Math.sign(mate) *
+        (10000 - Math.abs(mate) - (uci && mate > 0 && !c.isCheckmate() ? 1 : 0))
+      : side * row.score;
+    return { row, score, line: uci ? [uci, ...row.pv] : row.pv };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 const library = [
   [
@@ -259,6 +266,7 @@ function extract(pgn, user) {
       return {
         fen: m.before,
         played: m.lan,
+        previous: history[history.indexOf(m) - 1],
         recorded: history
           .slice(history.indexOf(m), history.indexOf(m) + 10)
           .map((move) => move.lan),
@@ -274,6 +282,7 @@ function extract(pgn, user) {
 }
 const quality = (s) => (Math.atan(s / 330) * 2) / Math.PI;
 async function analyze(t) {
+  const token = generation;
   t.best = await search(t.fen);
   if (t.best.score === 9999 && t.source) {
     t.title = "Finish in one";
@@ -282,10 +291,13 @@ async function analyze(t) {
       pieceNames[new Chess(t.fen).get(t.best.line[0].slice(0, 2)).type] +
       ". Check all the escape squares before you commit.";
   }
+  if (token !== generation) throw Error("Cancelled");
   if (t.played) {
     t.actual =
       t.played === t.best.line[0] ? t.best : await search(t.fen, t.played);
-    t.loss = quality(t.best.score) - quality(t.actual.score);
+    if (token !== generation) throw Error("Cancelled");
+    if (t.previous) t.previousRow = (await search(t.previous.before)).row;
+    t.loss = review(t, t.actual).loss;
   }
   return t;
 }
@@ -405,34 +417,23 @@ const pieceNames = {
   q: "queen",
   k: "king",
 };
-function describe(fen, result) {
-  const c = new Chess(fen),
-    m = c.move(result.line[0]);
-  if (c.isCheckmate())
-    return "Checkmate. The king has no escape and the check cannot be blocked or captured.";
-  if (c.isStalemate())
-    return "Stalemate. The opponent has no legal move and is not in check.";
-  let text = m.promotion
-    ? "The pawn promotes to a " + pieceNames[m.promotion] + "."
-    : m.captured
-      ? "This takes the " + pieceNames[m.captured] + " on " + m.to + "."
-      : m.piece === "k"
-        ? "The king steps to " + m.to + ", covering the adjacent squares."
-        : "The " + pieceNames[m.piece] + " moves to " + m.to + ".";
-  if (c.inCheck()) text += " Check forces a response.";
-  if (result.line[1]) {
-    const r = c.move(result.line[1]);
-    text +=
-      " Watch " +
-      r.san +
-      (r.captured
-        ? " taking the " + pieceNames[r.captured]
-        : r.promotion
-          ? " promoting the pawn"
-          : "") +
-      (c.isCheckmate() ? " for mate." : ".");
-  }
-  return text;
+function badge(t, r) {
+  const g = review(t, r);
+  return `<strong class="tempo" style="--grade:${g.color}">${g.label}${g.label === g.name ? "" : " · " + g.name}</strong>`;
+}
+function feedback(t, r, show = true) {
+  const goal =
+    t.best.score === 9999 && r.score !== 9999
+      ? "This drill asks for mate in one."
+      : t.best.score > 9900 && r.score < 9900
+        ? "Look for a line that keeps the forced mate."
+        : "";
+  return (
+    badge(t, r) +
+    '<div class="reason">' +
+    esc([message(t, r, show), goal].filter(Boolean).join(" ")) +
+    "</div>"
+  );
 }
 let evidence = [],
   plan = [],
@@ -441,7 +442,7 @@ function sound(t, r) {
   return (
     !(r.score <= -9900 && t.best.score > -9900) &&
     (t.best.score !== 9999 || r.score === 9999) &&
-    quality(t.best.score) - quality(r.score) < 0.1 &&
+    review(t, r).grade < 6 &&
     !(t.best.score > 9900 && r.score < 9900)
   );
 }
@@ -551,7 +552,7 @@ function profile() {
   main.innerHTML = `<section class="dna"><div class="label">${icon("sparkles")}${sample ? "Illustrative sample" : "Session report"}</div><h1>Endgame <span>DNA</span></h1><p>${esc(summary)} · ${evidence.length} sampled decisions</p>
  <div class="dnaGrid"><div class="card"><h3>Where did you hold your ground?</h3><p>Choose a category to inspect its moves.</p>
  ${groups.map(({ name, items, good }, i) => `<button class="metric" data-group="${i}"><strong>${name}</strong><b>${good} / ${items.length}</b><span>${Math.round((100 * good) / items.length)}%</span><progress max="${items.length}" value="${good}"></progress></button>`).join("")}
- <details><summary>How scores work</summary><p>${sample ? "Demo moves are handpicked examples. " : ""}Each fraction counts moves that met the drill standard. Stockfish searches to depth 12. Moves must stay within 0.10 on a compressed evaluation scale, preserve a detected forced mate and avoid new forced losses. A mate in one must be taken. Playing ahead starts at +1.80 and defending below −0.50. Categories overlap. Small samples can change quickly.</p></details></div>
+ <details><summary>How scores work</summary><p>${sample ? "Demo moves are handpicked examples. " : ""}Each fraction counts moves that met the drill standard. Stockfish searches to depth 12. Tempo grades each move from its change in winning chances. Moves must earn Good or better, preserve a detected forced mate and avoid new forced losses. A mate in one must be taken. Playing ahead starts at +1.80 and defending below −0.50. Categories overlap. Small samples can change quickly.</p></details></div>
  <div class="card"><div id="examples"></div><button id="train" class="primary">Start practice ${icon("arrow-right")}</button><button class="plain" id="mixed">Mixed practice</button><button class="plain" id="exitReport">Back home</button></div></div></section>`;
   function select(i) {
     const { items, name, miss } = groups[i];
@@ -565,7 +566,7 @@ function profile() {
       .querySelectorAll(".metric")
       .forEach((b, j) => b.setAttribute("aria-pressed", i === j));
     $("#examples").innerHTML =
-      `<div class="label">${miss ? "Practice focus" : "Keep sharp"}</div><h2>${name}</h2><p>${miss} of ${items.length} moves worth revisiting. ${choices.length} distinct ${choices.length === 1 ? "position" : "positions"}. Pick a move to start there.</p><div class="cases">${choices.map((t, j) => `<button class="case" data-item="${j}"><div><strong>${t.title}</strong><small>${esc(t.source)}</small></div><span>${seen.includes(key(t)) ? "Replay" : sound(t, t.actual) ? "Held" : "Review"} →</span></button>`).join("")}</div>`;
+      `<div class="label">${miss ? "Practice focus" : "Keep sharp"}</div><h2>${name}</h2><p>${miss} of ${items.length} moves worth revisiting. ${choices.length} distinct ${choices.length === 1 ? "position" : "positions"}. Pick a move to start there.</p><div class="cases">${choices.map((t, j) => `<button class="case" data-item="${j}"><div><strong>${t.title}</strong><small>${esc(t.source)}</small>${badge(t, t.actual)}</div><span>${seen.includes(key(t)) ? "Replay" : sound(t, t.actual) ? "Held" : "Review"} →</span></button>`).join("")}</div>`;
     document
       .querySelectorAll(".case")
       .forEach((b, j) => (b.onclick = () => begin(items, choices[j])));
@@ -634,7 +635,7 @@ function compare(t, a, b, left, right) {
             ? (r.score > 0 ? "Mate in " : "Mated in ") +
               (10000 - Math.abs(r.score))
             : (r.score > 0 ? "+" : "") + (r.score / 100).toFixed(2);
-        return `<div><h3>${i ? right : useGame ? "Your game" : left} <span>${score}</span></h3><div class="board">${cells.join("")}</div><p>${moves.map((m) => m.san).join(" ") || "Start"} ${c.isCheckmate() ? " · Mate" : step >= r.line.length ? " · End" : ""}</p></div>`;
+        return `<div><h3>${i ? right : useGame ? "Your game" : left} <span>${score}</span></h3><div class="board">${cells.join("")}</div>${badge(t, !i && useGame ? t.actual : r)}<p>${moves.map((m) => m.san).join(" ") || "Start"} ${c.isCheckmate() ? " · Mate" : step >= r.line.length ? " · End" : ""}</p></div>`;
       })
       .join("");
     $("#counter").textContent = step + " / " + max;
@@ -717,30 +718,12 @@ async function mutate(t, prior, id) {
     const actual = await search(candidate.fen, prior);
     if (id !== generation) return;
     if (
-      !sound({ best }, actual) &&
+      !sound({ best, fen: candidate.fen }, actual) &&
       (quality(best.score) - quality(actual.score) > 0.18 ||
         (best.score === 9999 && actual.score !== 9999))
     ) {
-      const oldMove = new Chess(candidate.fen).move(prior);
-      const reply = new Chess(oldMove.after);
-      const answer = actual.line[1] ? reply.move(actual.line[1]) : null;
-      const explanation = answer
-        ? "After " +
-          oldMove.san +
-          ", " +
-          answer.san +
-          (answer.captured
-            ? " takes the " + pieceNames[answer.captured]
-            : answer.san.endsWith("#")
-              ? " delivers mate"
-              : answer.san.endsWith("+")
-                ? " forces a response"
-                : " is the engine’s reply") +
-          ". "
-        : "";
       return {
         ...candidate,
-        explanation,
         best,
         actual,
         played: prior,
@@ -837,7 +820,7 @@ function lesson() {
     let variation = new Chess(t.fen),
       active = result;
     let step = 0;
-    coach.innerHTML = `<h3><span>${revealed ? "Model line" : "Well played"}</span></h3><div class="note">${describe(t.fen, result)}<br><b>${line(t.fen, result)}</b></div><p>${t.explanation || ""}${t.hint}</p>${t.played ? `<div class="note">${t.mutation ? "Previous plan" : sample ? "Sample move" : "Your move + engine replies"} · ${line(t.fen, t.actual)}<br>${describe(t.fen, t.actual)}</div>` : ""}`;
+    coach.innerHTML = `<h3><span>${revealed ? "Model line" : "Well played"}</span></h3><div class="note">${feedback(t, result)}<br><b>${line(t.fen, result)}</b></div><p>${t.hint}</p>${t.played ? `<div class="note">${t.mutation ? "Previous plan" : sample ? "Sample move" : "Your move + engine replies"} · ${line(t.fen, t.actual)}<br>${feedback(t, t.actual)}</div>` : ""}`;
     controls.innerHTML =
       '<div class="row"><button id="prev">← Back</button><button id="forward">Play reply →</button></div><button class="primary" id="next">' +
       (index + 1 === lessons.length ? "Finish session" : "Next drill →") +
@@ -1011,7 +994,7 @@ function lesson() {
       '<h3>Try another move</h3><div class="note">' +
       move.san +
       " · " +
-      describe(t.fen, r) +
+      feedback(t, r, false) +
       "<br>" +
       line(t.fen, r) +
       "</div><p>" +
