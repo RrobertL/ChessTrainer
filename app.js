@@ -80,17 +80,9 @@ function home() {
  <div class="row"><button class="plain" id="demo">${icon("play")}Try a demo</button><b></b><button class="plain" id="import">${icon("upload")}Import PGN</button></div></div>
  <figure><img src="${ART}" alt="Ivory and black kings facing off with a golden pawn"></figure></section>
  <section class="features">${[
-   [
-     "scan-search",
-     "Game analysis",
-     "Find turning points in your recent endgames.",
-   ],
-   ["target", "Targeted drills", "Replay key positions from your own games."],
-   [
-     "brain-circuit",
-     "Guided feedback",
-     "See why a move works and what to try next.",
-   ],
+   ["scan-search", "Endgame DNA", "See which decisions cost you ground."],
+   ["target", "Position mutations", "Change one square and rethink your plan."],
+   ["brain-circuit", "Butterfly effect", "Compare two futures side by side."],
  ]
    .map(
      ([i, h, p]) =>
@@ -267,6 +259,9 @@ function extract(pgn, user) {
       return {
         fen: m.before,
         played: m.lan,
+        recorded: history
+          .slice(history.indexOf(m), history.indexOf(m) + 10)
+          .map((move) => move.lan),
         title,
         hint,
         source:
@@ -323,6 +318,8 @@ async function start(user, data) {
         throw Error("No readable standard games found for this username.");
     }
     const list = [];
+    evidence = [];
+    sample = !user;
     for (const group of groups) {
       let top;
       for (const t of group) {
@@ -332,6 +329,7 @@ async function start(user, data) {
           "Endgame " + (list.length + 1) + " of " + groups.length;
         $("progress").value = list.length / groups.length;
         await analyze(t);
+        evidence.push(t);
         if (!top || t.loss > top.loss) top = t;
       }
       list.push(top);
@@ -352,12 +350,25 @@ async function start(user, data) {
     for (const t of library) {
       if (lessons.length >= 3 || id !== generation) break;
       $("#status").textContent = "Preparing drills…";
-      lessons.push(await analyze({ ...t }));
+      const n = library.indexOf(t);
+      const drill = await analyze(
+        sample
+          ? {
+              ...t,
+              played: ["e5d4", "a1a2", "e2f3"][n],
+              source: "Sample " + (n + 1),
+            }
+          : { ...t },
+      );
+      lessons.push(drill);
+      if (sample) evidence.push(drill);
     }
     if (id !== generation) return;
     index = 0;
     missed = 0;
-    lesson();
+    plan = [...lessons];
+    if (evidence.length) profile();
+    else lesson();
   } catch (e) {
     if (id !== generation) return;
     home();
@@ -422,17 +433,264 @@ function describe(fen, result) {
   }
   return text;
 }
+let evidence = [],
+  plan = [],
+  sample = false;
+function sound(t, r) {
+  return (
+    !(r.score <= -9900 && t.best.score > -9900) &&
+    (t.best.score !== 9999 || r.score === 9999) &&
+    quality(t.best.score) - quality(r.score) < 0.1 &&
+    !(t.best.score > 9900 && r.score < 9900)
+  );
+}
+function profile() {
+  const groups = [
+    ["Pawn endings", (t) => !/[qrnb]/i.test(t.fen.split(" ")[0])],
+    [
+      "Rook endings",
+      (t) => /r/i.test(t.fen.split(" ")[0]) && !/q/i.test(t.fen.split(" ")[0]),
+    ],
+    ["Queen endings", (t) => /q/i.test(t.fen.split(" ")[0])],
+    [
+      "Minor-piece endings",
+      (t) =>
+        !/[qr]/i.test(t.fen.split(" ")[0]) && /[bn]/i.test(t.fen.split(" ")[0]),
+    ],
+    ["Playing ahead", (t) => t.best.score >= 180],
+    ["Defending", (t) => t.best.score < -50],
+    ["Mate in one", (t) => t.best.score === 9999],
+  ]
+    .map(([name, test]) => {
+      const items = evidence
+        .filter(test)
+        .sort(
+          (a, b) =>
+            Number(sound(a, a.actual)) - Number(sound(b, b.actual)) ||
+            b.loss - a.loss,
+        );
+      const good = items.filter((t) => sound(t, t.actual)).length;
+      return { name, items, good, miss: items.length - good };
+    })
+    .filter((g) => g.items.length)
+    .sort((a, b) => b.miss - a.miss || b.items.length - a.items.length);
+  main.innerHTML = `<section class="dna"><div class="label">${icon("sparkles")}${sample ? "Illustrative sample" : "Session report"}</div><h1>Endgame <span>DNA</span></h1><p>${esc(summary)} · ${evidence.length} sampled decisions</p>
+ <div class="dnaGrid"><div class="card"><h3>Where did you hold your ground?</h3><p>Choose a category to inspect its moves.</p>
+ ${groups.map(({ name, items, good }, i) => `<button class="metric" data-group="${i}"><strong>${name}</strong><b>${good} / ${items.length}</b><span>${Math.round((100 * good) / items.length)}%</span><progress max="${items.length}" value="${good}"></progress></button>`).join("")}
+ <details><summary>How scores work</summary><p>${sample ? "Demo moves are handpicked examples. " : ""}Each fraction counts moves that met the drill standard. Stockfish searches to depth 12. Moves must stay within 0.10 on a compressed evaluation scale, preserve a detected forced mate and avoid new forced losses. A mate in one must be taken. Playing ahead starts at +1.80 and defending below −0.50. Categories overlap. Small samples can change quickly.</p></details></div>
+ <div class="card"><div id="examples"></div><button id="train" class="primary">Start practice ${icon("arrow-right")}</button><button class="plain" id="exitReport">Back home</button></div></div></section>`;
+  function select(i) {
+    const { items, name, miss } = groups[i];
+    document
+      .querySelectorAll(".metric")
+      .forEach((b, j) => b.setAttribute("aria-pressed", i === j));
+    $("#examples").innerHTML =
+      `<div class="label">${miss ? "Practice focus" : "Keep sharp"}</div><h2>${name}</h2><p>${miss} of ${items.length} moves worth revisiting. Pick one to train it first.</p><div class="cases">${items.map((t, j) => `<button class="case" data-item="${j}"><div><strong>${t.title}</strong><small>${esc(t.source)}</small></div><span>${sound(t, t.actual) ? "Held" : "Review"} →</span></button>`).join("")}</div>`;
+    document
+      .querySelectorAll(".case")
+      .forEach((b, j) => (b.onclick = () => begin(items[j])));
+  }
+  function begin(t) {
+    lessons = t ? [t, ...plan.filter((x) => x !== t)].slice(0, 6) : [...plan];
+    index = missed = 0;
+    lesson();
+  }
+  document
+    .querySelectorAll(".metric")
+    .forEach((b, i) => (b.onclick = () => select(i)));
+  $("#train").onclick = () => begin();
+  $("#exitReport").onclick = home;
+  select(0);
+  icons();
+}
+function compare(t, a, b, left, right) {
+  let step = 1;
+  const recorded = t.recorded?.length > 1;
+  let useGame = recorded;
+  const projection = a;
+  let max;
+  dlg.classList.add("wide");
+  dlg.addEventListener("close", () => dlg.classList.remove("wide"), {
+    once: true,
+  });
+  modal(
+    `<div class="label">Butterfly effect</div><h2>One decision, two lines</h2><div class="twins"></div><div class="row"><button id="earlier">← Back</button><b id="counter"></b><button id="later">Next →</button></div><p><span id="caption"></span> Scores estimate the first move from your side. The shorter line stops at its last move.</p>${recorded ? '<button id="swap">Switch line</button>' : ""}<p></p>`,
+  );
+  if (recorded)
+    $("#swap").onclick = () => {
+      useGame = !useGame;
+      frame();
+    };
+  function frame() {
+    a = useGame ? { line: t.recorded, score: t.actual.score } : projection;
+    max = Math.min(10, Math.max(a.line.length, b.line.length));
+    step = Math.min(step, max);
+    if (recorded)
+      $("#swap").textContent = useGame
+        ? "Show projected replies"
+        : "Show recorded game";
+    $("#caption").textContent = useGame
+      ? "The left board follows your PGN. The right shows a Stockfish line."
+      : "Stockfish projects both continuations.";
+
+    $(".twins").innerHTML = [a, b]
+      .map((r, i) => {
+        const c = new Chess(t.fen),
+          flip = c.turn() === "b",
+          moves = [];
+        for (const m of r.line.slice(0, step)) moves.push(c.move(m));
+        const last = moves.at(-1),
+          cells = c
+            .board()
+            .flat()
+            .map((p, k) => {
+              const sq = "abcdefgh"[k % 8] + (8 - Math.floor(k / 8));
+              return `<div class="square ${((k % 8) + Math.floor(k / 8)) % 2 ? "dark" : ""} ${last && [last.to, last.from].includes(sq) ? "chosen" : ""}">${p ? `<svg viewBox="0 0 40 40"><use href="#${p.color + p.type}"/></svg>` : ""}</div>`;
+            });
+        if (flip) cells.reverse();
+        const score =
+          Math.abs(r.score) > 9900
+            ? (r.score > 0 ? "Mate in " : "Mated in ") +
+              (10000 - Math.abs(r.score))
+            : (r.score > 0 ? "+" : "") + (r.score / 100).toFixed(2);
+        return `<div><h3>${i ? right : useGame ? "Your game" : left} <span>${score}</span></h3><div class="board">${cells.join("")}</div><p>${moves.map((m) => m.san).join(" ") || "Start"} ${c.isCheckmate() ? " · Mate" : step >= r.line.length ? " · End" : ""}</p></div>`;
+      })
+      .join("");
+    $("#counter").textContent = step + " / " + max;
+    $("#earlier").disabled = !step;
+    $("#later").disabled = step === max;
+  }
+  $("#earlier").onclick = () => {
+    step--;
+    frame();
+  };
+  $("#later").onclick = () => {
+    step++;
+    frame();
+  };
+  frame();
+}
+function* shifts(t) {
+  const original = new Chess(t.fen);
+  if (t.fen.split(" ")[2] !== "-" || t.fen.split(" ")[3] !== "-") return;
+  const pieces = original
+    .board()
+    .flat()
+    .filter((p) => p && ["k", "p"].includes(p.type))
+    .sort((a, b) => Number(b.type === "k") - Number(a.type === "k"));
+  for (const p of pieces) {
+    for (const to of ["d", "e", "c", "f", "b", "g", "a", "h"].flatMap((f) =>
+      Array.from("12345678", (n) => f + n),
+    )) {
+      const from = p.square,
+        dx = Math.abs(from.charCodeAt(0) - to.charCodeAt(0)),
+        dy = +to[1] - from[1];
+      if (
+        original.get(to) ||
+        Math.max(dx, Math.abs(dy)) !== 1 ||
+        (p.type === "p" &&
+          (dx || dy !== (p.color === "w" ? 1 : -1) || /[18]/.test(to)))
+      )
+        continue;
+      const c = new Chess(t.fen);
+      c.remove(from);
+      if (!c.put(p, to)) continue;
+      const fen = c.fen(),
+        enemy = original.turn() === "w" ? "b" : "w";
+      if (
+        c.isAttacked(
+          c.findPiece({ type: "k", color: enemy })[0],
+          original.turn(),
+        ) ||
+        c.inCheck() ||
+        c.isGameOver() ||
+        c.moves().length < 2
+      )
+        continue;
+      yield {
+        fen,
+        from,
+        to,
+        change:
+          (p.color === "w" ? "White" : "Black") +
+          " " +
+          pieceNames[p.type] +
+          " · " +
+          from +
+          " → " +
+          to,
+      };
+    }
+  }
+}
+async function mutate(t, prior, id) {
+  let attempts = 0;
+  for (const candidate of shifts(t)) {
+    if (id !== generation || attempts >= 14) return;
+    const c = new Chess(candidate.fen);
+    if (!c.moves({ verbose: true }).some((m) => m.lan === prior)) continue;
+    attempts++;
+    const best = await search(candidate.fen);
+    if (id !== generation) return;
+    if (best.line[0] === prior) continue;
+    const actual = await search(candidate.fen, prior);
+    if (id !== generation) return;
+    if (
+      !sound({ best }, actual) &&
+      (quality(best.score) - quality(actual.score) > 0.18 ||
+        (best.score === 9999 && actual.score !== 9999))
+    ) {
+      const oldMove = new Chess(candidate.fen).move(prior);
+      const reply = new Chess(oldMove.after);
+      const answer = actual.line[1] ? reply.move(actual.line[1]) : null;
+      const explanation = answer
+        ? "After " +
+          oldMove.san +
+          ", " +
+          answer.san +
+          (answer.captured
+            ? " takes the " + pieceNames[answer.captured]
+            : answer.san.endsWith("#")
+              ? " delivers mate"
+              : answer.san.endsWith("+")
+                ? " forces a response"
+                : " is the engine’s reply") +
+          ". "
+        : "";
+      return {
+        ...candidate,
+        explanation,
+        best,
+        actual,
+        played: prior,
+        title: "Position mutation",
+        source: candidate.change,
+        hint: classify(candidate.fen)[1],
+        mutation: true,
+      };
+    }
+  }
+}
+
 function lesson() {
   const t = lessons[index],
     id = generation,
     base = new Chess(t.fen),
     side = base.turn();
+  let mistake;
   let selected = "",
     busy = false,
     retry = false,
     hinted = false;
-  main.innerHTML = `<section class="practice"><div class="board"></div><div class="panel"><div class="label">${t.repeat ? "Review" : "Drill"} ${index + 1} / ${lessons.length}</div><p>${esc(summary)}</p><progress value="${index + 1}" max="${lessons.length}"></progress><h2>${t.title}</h2><p>${esc(t.source || "Fundamentals")} · ${side === "w" ? "White" : "Black"} to move</p><div id="coach" aria-live="polite"></div><div id="controls"></div><button class="plain" id="end">End session</button></div></section>`;
+  main.innerHTML = `<section class="practice"><div class="board"></div><div class="panel"><div class="label">${t.repeat ? "Review" : "Drill"} ${index + 1} / ${lessons.length}</div><p>${esc(summary)}</p><progress value="${index + 1}" max="${lessons.length}"></progress><h2>${t.title}</h2><p>${esc(t.source || "Fundamentals")} · ${side === "w" ? "White" : "Black"} to move</p><div id="coach" aria-live="polite"></div><div id="controls"></div><div class="row">${evidence.length ? '<button class="plain" id="report">Endgame DNA</button>' : ""}<button class="plain" id="end">End session</button></div></div></section>`;
   $("#end").onclick = home;
+  if ($("#report"))
+    $("#report").onclick = () => {
+      generation++;
+      engine?.terminate();
+      engine = null;
+      profile();
+    };
   const coach = $("#coach"),
     controls = $("#controls");
   function draw(c = base, marks = []) {
@@ -457,16 +715,20 @@ function lesson() {
   function reset() {
     selected = "";
     busy = false;
-    draw();
+    draw(base, t.mutation ? [t.from, t.to] : []);
     coach.innerHTML =
       '<div class="note">' +
-      (t.best.score === 9999
-        ? "Find checkmate in one."
-        : t.best.score > 180
-          ? "Keep your winning advantage."
-          : t.best.score < -180
-            ? "Find the toughest defense."
-            : "Find the strongest move.") +
+      (t.mutation
+        ? "One piece shifted. Does " +
+          new Chess(t.fen).move(t.played).san +
+          " still work? Test it or find a better plan."
+        : t.best.score === 9999
+          ? "Find checkmate in one."
+          : t.best.score > 180
+            ? "Keep your winning advantage."
+            : t.best.score < -180
+              ? "Find the toughest defense."
+              : "Find the strongest move.") +
       " Select a piece, then its destination.</div>";
     controls.innerHTML =
       '<div class="row"><button id="hint">' +
@@ -494,7 +756,7 @@ function lesson() {
     let variation = new Chess(t.fen),
       active = result;
     let step = 0;
-    coach.innerHTML = `<h3><span>${revealed ? "Model line" : "Well played"}</span></h3><div class="note">${describe(t.fen, result)}<br><b>${line(t.fen, result)}</b></div><p>${t.hint}</p>${t.played ? `<div class="note">In your game · ${line(t.fen, t.actual)}<br>${describe(t.fen, t.actual)}</div>` : ""}`;
+    coach.innerHTML = `<h3><span>${revealed ? "Model line" : "Well played"}</span></h3><div class="note">${describe(t.fen, result)}<br><b>${line(t.fen, result)}</b></div><p>${t.explanation || ""}${t.hint}</p>${t.played ? `<div class="note">${t.mutation ? "Previous plan" : sample ? "Sample move" : "Your move + engine replies"} · ${line(t.fen, t.actual)}<br>${describe(t.fen, t.actual)}</div>` : ""}`;
     controls.innerHTML =
       '<div class="row"><button id="prev">← Back</button><button id="forward">Play reply →</button></div><button class="primary" id="next">' +
       (index + 1 === lessons.length ? "Finish session" : "Next drill →") +
@@ -518,14 +780,12 @@ function lesson() {
     if (t.actual && result.line[0] !== t.actual.line[0]) {
       const toggle = document.createElement("button");
       toggle.className = "plain";
-      toggle.textContent = "Replay your original move";
+      toggle.textContent = "Replay first move";
       controls.prepend(toggle);
       toggle.onclick = () => {
         active = active === result ? t.actual : result;
         toggle.textContent =
-          active === result
-            ? "Replay your original move"
-            : "Return to solution";
+          active === result ? "Replay first move" : "Return to solution";
         variation = new Chess(t.fen);
         step = 0;
         render();
@@ -533,9 +793,69 @@ function lesson() {
       };
     }
     $("#forward").click();
+    const extras = document.createElement("div");
+    extras.className = "extras";
+    $("#next").before(extras);
+    const alternative = t.mutation ? t.actual : mistake || t.actual;
+    const pair =
+      t.recorded?.length > 1 ||
+      (alternative && alternative.line[0] !== t.best.line[0]);
+    if (pair) {
+      const btn = document.createElement("button");
+      btn.id = "compare";
+      btn.textContent = "Butterfly effect ↗";
+      extras.append(btn);
+      btn.onclick = () =>
+        compare(
+          t,
+          alternative,
+          t.best,
+          t.mutation
+            ? "Old plan"
+            : mistake
+              ? "Your attempt"
+              : sample
+                ? "Sample"
+                : "Your move",
+          "Engine",
+        );
+    }
+    if (!t.mutation && !t.repeat) {
+      const btn = document.createElement("button");
+      btn.id = "mutate";
+      btn.textContent = "Mutate position";
+      extras.append(btn);
+      btn.onclick = async () => {
+        btn.disabled = true;
+        btn.textContent = "Testing shifts…";
+        $("#next").disabled = true;
+        try {
+          const variant = await mutate(t, result.line[0], id);
+          if (id !== generation) return;
+          if (variant) {
+            lessons.splice(++index, 0, variant);
+            lesson();
+            return;
+          }
+          btn.textContent = "No decisive shift found";
+        } catch (e) {
+          btn.textContent = "Retry mutation";
+          btn.disabled = false;
+        } finally {
+          if (id === generation && btn.isConnected) $("#next").disabled = false;
+        }
+      };
+    }
     $("#next").onclick = () => {
       if (++index < lessons.length) return lesson();
       main.innerHTML = `<section class="panel center"><div class="label">Session complete</div><h2>${lessons.length - missed} positions trained</h2><p>${missed} revisited after hints or retries.</p><button class="primary" id="again">Practice again</button><button class="plain" id="back">Back home</button></section>`;
+      if (evidence.length) {
+        $("#back").insertAdjacentHTML(
+          "beforebegin",
+          '<button class="plain" id="stats">Review Endgame DNA</button>',
+        );
+        $("#stats").onclick = profile;
+      }
       $("#again").onclick = () => {
         index = 0;
         lessons = lessons.filter((l) => !l.repeat);
@@ -598,13 +918,8 @@ function lesson() {
       return;
     }
     if (id !== generation) return;
-    if (
-      !(r.score <= -9900 && t.best.score > -9900) &&
-      (t.best.score !== 9999 || r.score === 9999) &&
-      quality(t.best.score) - quality(r.score) < 0.1 &&
-      !(t.best.score > 9900 && r.score < 9900)
-    )
-      return finish(r);
+    if (sound(t, r)) return finish(r);
+    mistake = r;
     retry = true;
     coach.innerHTML =
       '<h3>Try another move</h3><div class="note">' +
